@@ -113,6 +113,17 @@ def _img_part(im, fmt: str):
     return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
 
 
+def _render(data: bytes, idx: int, dpi: int):
+    """直接用 pypdfium2 轉圖（避開 pdfplumber to_image 的版本相容問題），回傳 PIL RGB 圖。"""
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(data)
+    try:
+        return pdf[idx].render(scale=dpi / 72).to_pil().convert("RGB")
+    finally:
+        pdf.close()
+
+
 def _strips(page, gap: float = 8.0) -> list[dict]:
     """地政網站把住址逐字渲染成小圖：依垂直位置把頁面上的圖片分群，每群就是一列欄位。"""
     groups: list[dict] = []
@@ -150,7 +161,7 @@ def collect_images(docs: list[dict], deep: bool) -> list:
                     groups = _strips(page)[:6]
                     if groups:
                         scale = 300 / 72
-                        big = page.to_image(resolution=300).original.convert("RGB")
+                        big = _render(d["bytes"], i, 300)
                         for k, g in enumerate(groups, 1):
                             box = (
                                 max(0, (g["x0"] - 4) * scale), max(0, (g["top"] - 3) * scale),
@@ -162,7 +173,7 @@ def collect_images(docs: list[dict], deep: bool) -> list:
                             n_img += 1
                         continue
                 parts.append(types.Part.from_text(text=f"【整頁截圖｜{d['name']} 第{i + 1}頁】"))
-                parts.append(_img_part(page.to_image(resolution=130).original.convert("RGB"), "JPEG"))
+                parts.append(_img_part(_render(d["bytes"], i, 130), "JPEG"))
                 n_img += 1
     return parts
 
@@ -363,7 +374,10 @@ def generate(client, model: str, contents, key: str, prog=None, fallbacks=()) ->
 def run_module(client, model, key, category, zoning, text, images, prog=None, fallbacks=()) -> dict:
     prompt = build_prompt(key, category, zoning, text)
     contents = [*images, prompt] if images else prompt
-    return generate(client, model, contents, key, prog, fallbacks)
+    res = generate(client, model, contents, key, prog, fallbacks)
+    if key == "route" and res.get("df") is not None:
+        res["df"] = apply_owner_titles(res["df"], text)
+    return res
 
 
 def partial_route_df(text: str):
@@ -409,6 +423,42 @@ def parse_route(text: str) -> pd.DataFrame:
         if isinstance(r, dict)
     ]
     return pd.DataFrame(rows, columns=[k for k, _ in ROUTE_FIELDS])
+
+
+# ---- 所有權人稱謂：由程式依身分證第二碼判定 ----
+_OWNER_RE = re.compile(
+    r"所有權人姓名[ \t]*(\S)[^\n]*\n[ \t]*統一編號[ \t]*([A-Za-z][0-9A-Za-z*]{9})"
+)
+
+
+def owner_title(uid: str) -> str:
+    """第二碼 1＝先生、2＝女士；其他（外籍、居留證等）＝君。"""
+    return {"1": "先生", "2": "女士"}.get(uid[1:2], "君")
+
+
+def parse_owners(text: str) -> dict[str, set[str]]:
+    """從謄本文字取出 {身分證前四碼: {姓氏}}。法人統編（8 碼數字）不會被比對到。"""
+    people: dict[str, set[str]] = {}
+    for m in _OWNER_RE.finditer(text):
+        people.setdefault(m.group(2)[:4].upper(), set()).add(m.group(1))
+    return people
+
+
+def apply_owner_titles(df: pd.DataFrame, text: str) -> pd.DataFrame:
+    people = parse_owners(text)
+    if not people or df is None or df.empty:
+        return df
+    df = df.copy()
+    for i, r in df.iterrows():
+        pre = r["id_prefix"].strip().upper()[:4]
+        surnames = people.get(pre)
+        if not surnames:
+            continue
+        first = r["owner"][:1]
+        sn = first if first in surnames else (next(iter(surnames)) if len(surnames) == 1 else None)
+        if sn:
+            df.at[i, "owner"] = sn + owner_title(pre)
+    return df
 
 
 def maps_url(addr: str) -> str | None:
