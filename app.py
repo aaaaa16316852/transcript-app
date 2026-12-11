@@ -430,7 +430,7 @@ if view:
     ok_keys = [k for k in view["keys"] if k in view["results"]]
     if ok_keys:
         stamp = core.now().strftime("%Y%m%d_%H%M")
-        d1, d2, _ = st.columns([1.3, 1.3, 2])
+        d1, d2, d3, _ = st.columns([1.3, 1.3, 1.3, 1])
         d1.download_button(
             "📥 手機版網頁 (.html)",
             data=core.build_html(view),
@@ -445,6 +445,16 @@ if view:
             mime="text/markdown",
             **WIDE,
         )
+        print_html = core.build_print_html(view)
+        if print_html:
+            d3.download_button(
+                "🖨️ 紙本拜訪表 (.html)",
+                data=print_html,
+                file_name=f"紙本拜訪表_{stamp}.html",
+                mime="text/html",
+                help="下載後用瀏覺器開啟，按「列印」（A4 橫式）；最後一欄留白供手寫。",
+                **WIDE,
+            )
         tabs = st.tabs([core.MODULES[k]["label"] for k in ok_keys])
         for tab, k in zip(tabs, ok_keys):
             with tab:
