@@ -91,7 +91,8 @@ def extract_pdf(data: bytes, precise: bool = False):
         for i, page in enumerate(pdf.pages):
             page = page.filter(lambda o: o.get("object_type") != "char" or o.get("size", 0) < _WATERMARK_SIZE)
             t = _norm(page.extract_text(layout=precise) or "")
-            if _needs_vision(t):
+            blank = len(t.strip()) < 30 and not page.images  # 幾乎空白、也沒有圖：不是掃描檔，不必送圖
+            if not blank and _needs_vision(t):
                 need_vision.append(i)
             pages_text.append(t)
     return pages_text, need_vision
@@ -122,6 +123,16 @@ def _render(data: bytes, idx: int, dpi: int):
         return pdf[idx].render(scale=dpi / 72).to_pil().convert("RGB")
     finally:
         pdf.close()
+
+
+_OWNER_LABEL = re.compile(
+    r"所有權人姓名[ \t]*(\S+)[^\n]*\n[ \t]*統一編號[ \t]*([A-Za-z][0-9A-Za-z*]{3})"
+)
+
+
+def _owner_labels(page_text: str) -> list[str]:
+    """依序列出該頁所有權人（姓名＋身分證前四碼），用來標註每張住址截圖屬於誰。"""
+    return [f"{m.group(1)}（{m.group(2).upper()}）" for m in _OWNER_LABEL.finditer(page_text)]
 
 
 def _strips(page, gap: float = 8.0) -> list[dict]:
@@ -159,6 +170,9 @@ def collect_images(docs: list[dict], deep: bool) -> list:
                 page = pdf.pages[i]
                 if i in crop:
                     groups = _strips(page)[:6]
+                    owners = _owner_labels(d["pages_text"][i])
+                    if owners and len(owners) != len(groups):
+                        owners = []  # 數量對不上就不標，避免標錯人
                     if groups:
                         scale = 300 / 72
                         big = _render(d["bytes"], i, 300)
@@ -167,7 +181,8 @@ def collect_images(docs: list[dict], deep: bool) -> list:
                                 max(0, (g["x0"] - 4) * scale), max(0, (g["top"] - 3) * scale),
                                 min(big.width, (g["x1"] + 4) * scale), min(big.height, (g["bottom"] + 3) * scale),
                             )
-                            label = f"【住址截圖｜{d['name']} 第{i + 1}頁" + (f" 第{k}列" if len(groups) > 1 else "") + "】"
+                            who = f"｜所有權人：{owners[k - 1]}" if owners else ""
+                            label = f"【住址截圖｜{d['name']} 第{i + 1}頁" + (f" 第{k}列" if len(groups) > 1 else "") + who + "】"
                             parts.append(types.Part.from_text(text=label))
                             parts.append(_img_part(big.crop(tuple(int(v) for v in box)), "PNG"))
                             n_img += 1
@@ -188,8 +203,11 @@ SYSTEM_PROMPT = (
     "2. 地號、面積、持分、金額、日期須逐字核對原文，不得四捨五入或改寫。\n"
     "3. 引用事項時註明來源頁碼或登記次序（例如：第2頁、登記次序0003）。\n"
     "4. 使用繁體中文，直接輸出結果，不要開場白、結尾客套或重複題目。\n"
-    "5. 若附有圖片（整頁或住址截圖，圖前有文字標明來源檔案與頁碼），文字層缺漏的欄位（如住址）以圖片為準；"
-    "圖中看不清楚的字請寫「（辨識不清）」，嚴禁猜測或補字。"
+    "5. 若附有圖片（整頁或住址截圖，圖前有文字標明來源檔案、頁碼，有時還標明所有權人），文字層缺漏的欄位（如住址）以圖片為準；"
+    "圖中看不清楚的字請寫「（辨識不清）」，嚴禁猜測或補字。\n"
+    "6. 住址截圖就是該檔案、該頁所有權人的住址，要逐字抄寫：地政機關會用「*」遮蔽門牌號碼，"
+    "「*」原樣保留，不算看不清楚，也不能因此寫「謄本未載」；縣市名稱沿用圖上寫法（如「台南縣永康市」），不要自行改成現行行政區。\n"
+    "7. 只要該所有權人有對應的住址截圖，address 欄就不得是「謄本未載」；只有完全沒有圖、文字層也沒有住址時才可寫「謄本未載」。"
 )
 
 _ROUTE_PROMPT = """任務：整理外勤拜訪名單。
@@ -197,7 +215,7 @@ _ROUTE_PROMPT = """任務：整理外勤拜訪名單。
 - station：拜訪站別與區域，例如「第1站｜善化區文正里」；請依行政區、里鄰把相近地址排在一起，方便順路拜訪
 - owner：所有權人稱謂（姓氏加「先生／女士」；公司、法人、機關保留全名）
 - id_prefix：身分證字號前四碼（僅前四碼，其餘不得出現）
-- address：謄本所載戶籍或通訊地址，須含完整門牌號碼與樓層；謄本只有路名或未載明時填「謄本未載」，嚴禁自行補全或猜測
+- address：所有權人的住址。以「住址截圖」為準（圖前標籤會註明所有權人），逐字照抄，門牌被遮蔽的「*」原樣保留（例：台南縣永康市埔園里38鄰龍國街***）；沒有截圖時才讀文字層；兩者皆無才填「謄本未載」，嚴禁自行補全或猜測
 - land_no：地號或建號
 - area：面積（含單位）
 - share：權利範圍（持分，如 1/3）
