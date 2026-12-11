@@ -118,7 +118,14 @@ def _render(data: bytes, idx: int, dpi: int):
     """直接用 pypdfium2 轉圖（避開 pdfplumber to_image 的版本相容問題），回傳 PIL RGB 圖。"""
     import pypdfium2 as pdfium
 
-    pdf = pdfium.PdfDocument(data)
+    try:
+        pdf = pdfium.PdfDocument(data)
+    except Exception as e:  # noqa: BLE001
+        import pdfplumber as _pp
+
+        raise RuntimeError(
+            f"{e}｜pypdfium2 {getattr(pdfium, '__version__', '?')}／pdfplumber {_pp.__version__}／檔案 {len(data):,} 位元組"
+        ) from e
     try:
         return pdf[idx].render(scale=dpi / 72).to_pil().convert("RGB")
     finally:
@@ -133,6 +140,45 @@ _OWNER_LABEL = re.compile(
 def _owner_labels(page_text: str) -> list[str]:
     """依序列出該頁所有權人（姓名＋身分證前四碼），用來標註每張住址截圖屬於誰。"""
     return [f"{m.group(1)}（{m.group(2).upper()}）" for m in _OWNER_LABEL.finditer(page_text)]
+
+
+def _stitch_strip(page, g: dict, scale: int = 8):
+    """不經 pdfium：把嵌在 PDF 裡的逐字小圖（含透明度遮罩）直接解碼，依 x 座標由左到右拼成一列。
+    任何一張解不出來就丟出例外，由呼叫端改走轉圖流程。"""
+    from PIL import Image
+
+    items = [im for im in page.images if im["top"] >= g["top"] - 1 and im["bottom"] <= g["bottom"] + 1]
+    items.sort(key=lambda x: x["x0"])
+    if not items:
+        raise ValueError("no images")
+    tiles = []
+    for im in items:
+        st_ = im["stream"]
+        w, h = int(st_.attrs["Width"]), int(st_.attrs["Height"])
+        data = st_.get_data()
+        n = len(data) // (w * h)
+        if n not in (1, 3) or st_.attrs.get("BitsPerComponent", 8) != 8:
+            raise ValueError("unsupported image")
+        rgb = Image.frombytes("L" if n == 1 else "RGB", (w, h), data).convert("RGB")
+        sm = st_.attrs.get("SMask")
+        if sm is not None:
+            sm = sm.resolve() if hasattr(sm, "resolve") else sm
+            a = sm.get_data()
+            if len(a) != w * h:
+                raise ValueError("unsupported mask")
+            bg = Image.new("RGB", (w, h), "white")
+            rgb = Image.composite(rgb, bg, Image.frombytes("L", (w, h), a))
+        tiles.append(rgb)
+    H = max(t.height for t in tiles)
+    out = Image.new("RGB", (sum(t.width for t in tiles), H), "white")
+    x = 0
+    for t in tiles:
+        out.paste(t, (x, 0))
+        x += t.width
+    out = out.resize((out.width * scale, out.height * scale), Image.LANCZOS)
+    pad = Image.new("RGB", (out.width + 40, out.height + 40), "white")
+    pad.paste(out, (20, 20))
+    return pad
 
 
 def _strips(page, gap: float = 8.0) -> list[dict]:
@@ -175,16 +221,22 @@ def collect_images(docs: list[dict], deep: bool) -> list:
                         owners = []  # 數量對不上就不標，避免標錯人
                     if groups:
                         scale = 300 / 72
-                        big = _render(d["bytes"], i, 300)
+                        big = None  # 需要時才轉圖（拼圖失敗的備援）
                         for k, g in enumerate(groups, 1):
-                            box = (
-                                max(0, (g["x0"] - 4) * scale), max(0, (g["top"] - 3) * scale),
-                                min(big.width, (g["x1"] + 4) * scale), min(big.height, (g["bottom"] + 3) * scale),
-                            )
+                            try:
+                                strip_img = _stitch_strip(page, g)
+                            except Exception:  # noqa: BLE001
+                                if big is None:
+                                    big = _render(d["bytes"], i, 300)
+                                box = (
+                                    max(0, (g["x0"] - 4) * scale), max(0, (g["top"] - 3) * scale),
+                                    min(big.width, (g["x1"] + 4) * scale), min(big.height, (g["bottom"] + 3) * scale),
+                                )
+                                strip_img = big.crop(tuple(int(v) for v in box))
                             who = f"｜所有權人：{owners[k - 1]}" if owners else ""
                             label = f"【住址截圖｜{d['name']} 第{i + 1}頁" + (f" 第{k}列" if len(groups) > 1 else "") + who + "】"
                             parts.append(types.Part.from_text(text=label))
-                            parts.append(_img_part(big.crop(tuple(int(v) for v in box)), "PNG"))
+                            parts.append(_img_part(strip_img, "PNG"))
                             n_img += 1
                         continue
                 parts.append(types.Part.from_text(text=f"【整頁截圖｜{d['name']} 第{i + 1}頁】"))
